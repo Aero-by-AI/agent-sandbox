@@ -1,6 +1,7 @@
 """Tests without a model: small files made on the spot. Run: python tests.py"""
 import glob
 import json
+import math
 import os
 import shutil
 import struct
@@ -344,6 +345,36 @@ class Passo3(teste_unificacao_Base):
                 for it in measurements._itens_lacrados(f, nv, 'lacrado', 1, 12):
                     self.assertEqual(measurements.confere('RESPOSTA: ' + it['g'], it['g'], it['t']), 1, (f, it))
 
+    def test_nota_nao_depende_da_ordem_dos_sinonimos(self):
+        """Expected answer with synonyms: the right answer scores the same wherever it is in the list; in a wrong one the most likely synonym counts."""
+        lp, ini = math.log, [('RESPOSTA', -.01, []), (':', -.01, []), (' ', -.01, [])]
+        certa = ini + [('perene', lp(.95), [('perene', lp(.95)), ('eterno', lp(.02))]), ('<|im_end|>', lp(.9), [])]
+        errada = ini + [('breve', lp(.95), [('breve', lp(.95)), ('eterno', lp(.02)), ('perene', lp(.01))]), ('<|im_end|>', lp(.9), [])]
+        for g in ('duradouro|eterno|permanente|perene', 'perene|duradouro|eterno|permanente'):
+            self.assertAlmostEqual(measurements.nota(certa, g, 'texto'), lp(.95))
+            self.assertAlmostEqual(measurements.nota(errada, g, 'texto'), lp(.02))
+        self.assertEqual(measurements.nota(certa, '|', 'texto'), measurements.PISO)
+
+    def test_nota_de_resposta_vazia_e_o_piso(self):
+        """"RESPOSTA:" and then the end token: it did not answer. The marker is not read as text, and the score does not depend on the chance of stopping."""
+        ini = [('RESPOSTA', -.01, []), (':', -.01, [])]
+        for fim in ('<|im_end|>', '</s>', '<|endoftext|>'):
+            for lp in (-.1, -6.):
+                for meio in ([], [('\n', -.5, [])]):
+                    toks = ini + meio + [(fim, lp, [(fim, lp), ('perene', -6.), ('imend', -3.)])]
+                    for g, t in (('perene', 'texto'), ('imend|s', 'texto'), ('42', 'int')):
+                        self.assertEqual(measurements.nota(toks, g, t), measurements.PISO, (fim, lp, meio, g))
+        parou = ini + [(' per', -.2, []), ('<|im_end|>', -.3, [('<|im_end|>', -.3), ('ene', -2.)])]     # began right and stopped: the chance of going on counts
+        self.assertAlmostEqual(measurements.nota(parou, 'perene', 'texto'), -2.2)
+
+    def test_confianca_nao_conta_o_token_de_fim(self):
+        """The confidence is the lowest probability among the tokens of the value: the doubt about stopping (end token) is left out, the one about the value is not."""
+        v = [('RESPOSTA', .99, []), (':', .99, []), (' ', .99, []), ('42', .96, [])]
+        for fim in ([], [('<|im_end|>', .05, [])], [('</s>', .05, [])], [('\n', .9, []), ('<|im_end|>', .05, [])]):
+            self.assertEqual(measurements._escore('RESPOSTA: 42', v + fim), .96, fim)
+        self.assertEqual(measurements._escore(' RESPOSTA: 42', v + [('<|im_end|>', .05, [])]), .96)       # text not aligned with the tokens
+        self.assertEqual(measurements._escore('RESPOSTA: 4 2', v[:3] + [('4', .96, []), (' ', .9, []), ('2', .3, []), ('<|im_end|>', .05, [])]), .3)
+
 
 class Passo4(Passo2):
     """Review fixes. Inherits only the helpers: the Passo2 tests do not run again (load_tests, at the end)."""
@@ -522,6 +553,23 @@ class VerificarRestauracao(teste_unificacao_Base):
 
     def edita(self, t=T, v=3):
         srv.executa('op', {'t': t, 'op': 'escala', 'v': v, 'alcance': 'tensor'})
+
+    def test_referencia_recusa_tensor_tocado_ilegivel(self):
+        self.edita()
+        srv.executa('restaurar', {'t': 'tudo'})
+        with patch.object(pv, 'difere', side_effect=OSError('unreadable')), patch.object(srv, '_restauro_mede', return_value=[]) as medir:
+            self.recusa(lambda: srv.executa('restauro_referencia', {}), 'could not be checked', 'was not saved')
+            medir.assert_not_called()
+        self.assertFalse(os.path.exists(srv.RESTAURO))
+
+    def test_coluna_fora_da_linha_nao_grava(self):
+        """A column past the end of the row is another row's number: it is refused, and nothing is written or claimed."""
+        largura, antes = self.s.tensores[T]['dims'][0], bytes(self.s.mem.b)
+        for coluna in (-1, largura):
+            self.recusa(lambda: srv.executa('por', {'t': T, 'linha': 1, 'coluna': coluna, 'valor': 3}), f'column ranges from 0 to {largura - 1}')
+            self.assertEqual((bytes(self.s.mem.b), self.s.est['editados']), (antes, {}))
+        srv.executa('por', {'t': T, 'linha': 1, 'coluna': largura - 1, 'valor': 3})
+        self.assertNotEqual(bytes(self.s.mem.b), antes)
 
     def test_sem_edicao_e_sem_referencia_nao_aprova(self):
         r = self.ve()
